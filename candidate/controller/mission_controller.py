@@ -15,12 +15,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
+sys.path.insert(0, str(REPO_ROOT / "candidate" / "black-box"))
 
 from atlas_client import AtlasClient  # noqa: E402
+from black_box import load_handover, record_run  # noqa: E402
 
 DEFAULT_SPEED = 0.75
 LINEAR_SPEED = 0.5
-HOVER_CLEARANCE = 0.14
+HOVER_CLEARANCE = 0.09
 RELEASE_CLEARANCE = 0.002
 SHOULDER_Z = 0.32
 MAX_WRIST_REACH = 0.78
@@ -140,7 +142,7 @@ def _generate_candidate_waypoints(
     # General radial corridor points (inner, mid, outer) across y lanes
     for x in (0.20, 0.34, 0.50, 0.66):
         for y in (-0.36, -0.18, 0.0, 0.18, 0.36):
-            for z in (0.30, 0.52, 0.72):
+            for z in (0.30, 0.42, 0.54, 0.72):
                 pts.append([x, y, z])
 
     # Deduplicate roughly on a 2 cm grid and filter by workspace/reach
@@ -176,6 +178,34 @@ def _segment_clear(
     return cache[key]
 
 
+def _shortcut_joint_path(
+    client: AtlasClient,
+    joint_path: List[List[float]],
+    tcp_path: List[List[float]],
+    safety_margin: float,
+) -> Tuple[List[List[float]], List[List[float]]]:
+    """Greedily skip redundant intermediate waypoints if direct segment is collision-free."""
+    if len(joint_path) <= 2:
+        return joint_path, tcp_path
+    kept_q = [joint_path[0]]
+    kept_p = [tcp_path[0]]
+    i = 0
+    while i < len(joint_path) - 1:
+        next_i = i + 1
+        for j in range(len(joint_path) - 1, i + 1, -1):
+            col = client.check_collision(
+                {"fromJoints": joint_path[i], "toJoints": joint_path[j]},
+                {"safetyMargin": safety_margin},
+            )
+            if col.get("ok") and not col["data"]["colliding"]:
+                next_i = j
+                break
+        kept_q.append(joint_path[next_i])
+        kept_p.append(tcp_path[next_i])
+        i = next_i
+    return kept_q, kept_p
+
+
 def plan_joint_path(
     client: AtlasClient,
     start_joints: List[float],
@@ -195,16 +225,16 @@ def plan_joint_path(
         if not goal_branches:
             continue
 
-        # 1. Fast path: test direct joint-space segment
-        for q_goal in goal_branches:
-            col = client.check_collision(
-                {"fromJoints": start_joints, "toJoints": q_goal},
-                {"safetyMargin": margin},
-            )
-            if col.get("ok") and not col["data"]["colliding"]:
-                return [q_goal], [start_pos, goal_pos]
+        # 1. Fast path: test only the nearest IK branch so flipped branches don't preempt shorter detours
+        q_nearest = goal_branches[0]
+        col = client.check_collision(
+            {"fromJoints": start_joints, "toJoints": q_nearest},
+            {"safetyMargin": margin},
+        )
+        if col.get("ok") and not col["data"]["colliding"]:
+            return [q_nearest], [start_pos, goal_pos]
 
-        # 2. Dynamic roadmap + lazy A* search
+        # 2. Dynamic roadmap + lazy A* search (compares smooth detours vs alternate IK branches)
         candidates = _generate_candidate_waypoints(start_pos, goal_pos, env)
         nodes_q: List[List[float]] = [start_joints]
         nodes_p: List[List[float]] = [start_pos]
@@ -217,7 +247,7 @@ def plan_joint_path(
 
         for p in candidates:
             for q_wp in _solve_free_ik_branches(
-                client, p, 0.0, start_joints, safety_margin=margin, max_branches=1
+                client, p, goal_yaw, start_joints, safety_margin=margin, max_branches=1
             ):
                 nodes_q.append(q_wp)
                 nodes_p.append(p)
@@ -253,6 +283,7 @@ def plan_joint_path(
                     cur = parent_map[cur]
                 joint_path.reverse()
                 tcp_path.reverse()
+                joint_path, tcp_path = _shortcut_joint_path(client, joint_path, tcp_path, margin)
                 return joint_path[1:], tcp_path
 
             # Expand goal nodes + K nearest unvisited roadmap nodes
@@ -328,9 +359,12 @@ def _grasp_with_recovery(
     client: AtlasClient,
     target_id: str,
     env: Dict[str, Any],
+    speed_scale: float = LINEAR_SPEED,
+    skip_zero_dist_realign: bool = False,
     max_attempts: int = MAX_GRASP_ATTEMPTS,
-) -> Dict[str, Any]:
+) -> Tuple[Dict[str, Any], bool]:
     """Attempt close_gripper with inspect_gripper verification and bounded slip recovery."""
+    slip_observed = False
     for attempt in range(1, max_attempts + 1):
         res = client.close_gripper()
         grip = _require_ok(client.inspect_gripper(), "inspect_gripper")["data"]
@@ -340,8 +374,9 @@ def _grasp_with_recovery(
             and grip.get("state") == "closed"
             and grip.get("holdingObjectId") == target_id
         ):
-            return grip
+            return grip, slip_observed
 
+        slip_observed = True
         print(
             f"[grasp] attempt={attempt}/{max_attempts} code={res.get('code')} "
             f"holding={grip.get('holdingObjectId')} -> opening jaws to recover"
@@ -350,10 +385,15 @@ def _grasp_with_recovery(
 
         if attempt < max_attempts:
             obj = _sense_object_pose(client, target_id, env)
+            tcp_pos = _require_ok(client.get_end_effector_pose(), "get_end_effector_pose")["data"]["position"]
+            dist_xy = math.hypot(tcp_pos[0] - obj["position"][0], tcp_pos[1] - obj["position"][1])
+            dist_z = abs(tcp_pos[2] - obj["position"][2])
+            if skip_zero_dist_realign and dist_xy < 0.001 and dist_z < 0.001:
+                continue
             _require_ok(
                 client.move_to_pose(
                     client.create_top_down_pose(obj["position"], obj.get("yaw", 0.0)),
-                    {"mode": "linear", "speedScale": LINEAR_SPEED},
+                    {"mode": "linear", "speedScale": speed_scale},
                 ),
                 f"realign_pick_attempt_{attempt + 1}",
             )
@@ -362,7 +402,18 @@ def _grasp_with_recovery(
 
 
 def run_mission(client: AtlasClient) -> None:
-    """Execute dynamic obstacle-avoiding pick-and-place with noise and slip recovery."""
+    """Execute dynamic obstacle-avoiding pick-and-place with Black Box handover."""
+    handover = load_handover()
+    bb_state = handover["handoverState"]
+    bb_policy = bb_state["policy"]
+    max_speed = max(0.05, min(1.0, float(bb_policy.get("maxSpeedScale", 1.0))))
+    slip_history = bb_state["observedFaults"]["slipFaultCount"]
+    skip_zero_realign = bool(bb_policy.get("skipZeroDistRealign", True)) and slip_history > 0
+    print(
+        f"[black-box] runCount={bb_state['runCount']} maxSpeedScale={max_speed} "
+        f"slipHistory={slip_history} skipZeroDistRealign={skip_zero_realign}"
+    )
+
     env = _require_ok(client.scan_environment(), "scan_environment")["data"]
     dest = env["destination"]
     target_id = dest.get("targetObjectId") or env["objects"][0]["id"]
@@ -375,33 +426,40 @@ def run_mission(client: AtlasClient) -> None:
     dx, dy, dz = dest["position"]
     surface_z = dest.get("surfaceZ", dz - obj_height / 2.0)
     release_z = surface_z + obj_height / 2.0 + RELEASE_CLEARANCE
+    place_yaw = dest.get("yaw", 0.0) if dest.get("yawTolerance") is not None else obj_yaw
 
     # 1. Route around obstacles to hover above object, descend, and grasp with slip recovery
-    _move_along_plan(client, [ox, oy, oz + HOVER_CLEARANCE], obj_yaw, env)
+    _move_along_plan(client, [ox, oy, oz + HOVER_CLEARANCE], obj_yaw, env, speed_scale=max_speed)
     _require_ok(
         client.move_to_pose(
             client.create_top_down_pose([ox, oy, oz], obj_yaw),
-            {"mode": "linear", "speedScale": LINEAR_SPEED},
+            {"mode": "linear", "speedScale": max_speed},
         ),
         "descend_pick",
     )
-    _grasp_with_recovery(client, target_id, env)
+    _, slip_observed = _grasp_with_recovery(
+        client,
+        target_id,
+        env,
+        speed_scale=max_speed,
+        skip_zero_dist_realign=skip_zero_realign,
+    )
 
     # 2. Lift cleanly, then plan transit WITH carried box to hover above destination
     _require_ok(
         client.move_to_pose(
             client.create_top_down_pose([ox, oy, oz + HOVER_CLEARANCE], obj_yaw),
-            {"mode": "linear", "speedScale": LINEAR_SPEED},
+            {"mode": "linear", "speedScale": max_speed},
         ),
         "lift_pick",
     )
-    _move_along_plan(client, [dx, dy, release_z + HOVER_CLEARANCE], 0.0, env)
+    _move_along_plan(client, [dx, dy, release_z + HOVER_CLEARANCE], place_yaw, env, speed_scale=max_speed)
 
-    # 3. Descend, release, verify jaws empty, and retract
+    # 3. Descend, release, and verify jaws empty
     _require_ok(
         client.move_to_pose(
-            client.create_top_down_pose([dx, dy, release_z], 0.0),
-            {"mode": "linear", "speedScale": LINEAR_SPEED},
+            client.create_top_down_pose([dx, dy, release_z], place_yaw),
+            {"mode": "linear", "speedScale": max_speed},
         ),
         "descend_place",
     )
@@ -410,15 +468,20 @@ def run_mission(client: AtlasClient) -> None:
     if grip_after.get("holdingObjectId") is not None:
         raise RuntimeError(f"Object still held after open_gripper: {grip_after}")
 
-    _require_ok(
-        client.move_to_pose(
-            client.create_top_down_pose([dx, dy, release_z + HOVER_CLEARANCE], 0.0),
-            {"mode": "linear", "speedScale": 0.6},
-        ),
-        "retract_place",
-    )
-
     status = _require_ok(client.get_mission_status(), "get_mission_status")["data"]
+    m = status["metrics"]
+    noise_observed = bool((env.get("sensorModel") or {}).get("noiseEnabled"))
+    record_run({
+        "scenarioId": env["scenarioId"],
+        "seed": env.get("seed"),
+        "success": status["success"],
+        "simTime": m["simTime"],
+        "totalJointMovement": m["totalJointMovement"],
+        "endEffectorPathLength": m["endEffectorPathLength"],
+        "commandCount": m["commandCount"],
+        "slipFaultObserved": slip_observed,
+        "noiseObserved": noise_observed,
+    })
     print(f"[mission] scenario={env['scenarioId']} success={status['success']} reason={status.get('reason')}")
 
 
