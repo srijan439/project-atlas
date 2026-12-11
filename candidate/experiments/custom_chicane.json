@@ -1,0 +1,76 @@
+{
+  "id": "custom_chicane",
+  "name": "Custom — Inner Rack + Tall Pillar Chicane with Noise & Slip",
+  "level": 1,
+  "description": "Combines an inner equipment rack and a tall vertical pillar blocking both inner and overhead paths, forcing an outer-corridor detour under sensor noise and a transient gripper slip.",
+  "workspace": {
+    "xMin": -0.75,
+    "xMax": 0.85,
+    "yMin": -0.80,
+    "yMax": 0.80,
+    "zMin": 0.0,
+    "zMax": 1.15
+  },
+  "initialJoints": [0, 0, 0, 0, 1.5707963267948966, 0],
+  "platforms": [
+    {
+      "id": "source_station",
+      "label": "Source Station A",
+      "role": "source",
+      "position": [0.46, -0.34, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    },
+    {
+      "id": "destination_station",
+      "label": "Processing Station B (Shifted)",
+      "role": "destination",
+      "position": [0.42, 0.36, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    }
+  ],
+  "objects": [
+    {
+      "id": "EM-01",
+      "name": "Energy Module 01",
+      "position": [0.46, -0.34, 0.08],
+      "yaw": 0.4,
+      "size": [0.07, 0.07, 0.08]
+    }
+  ],
+  "destination": {
+    "id": "destination_station",
+    "targetObjectId": "EM-01",
+    "position": [0.42, 0.36, 0.08],
+    "surfaceZ": 0.04,
+    "tolerance": 0.025,
+    "zTolerance": 0.012,
+    "yawTolerance": null
+  },
+  "obstacles": [
+    {
+      "id": "inner_rack",
+      "type": "box",
+      "position": [0.28, 0.0, 0.24],
+      "size": [0.14, 0.14, 0.48],
+      "yaw": 0
+    },
+    {
+      "id": "tall_center_pillar",
+      "type": "cylinder",
+      "position": [0.52, 0.02, 0.44],
+      "radius": 0.06,
+      "height": 0.88
+    }
+  ],
+  "sensorNoise": {
+    "enabled": true,
+    "maxPositionError": 0.010,
+    "maxYawError": 0.08
+  },
+  "faultInjection": {
+    "enabled": true,
+    "gripperSlipAttempts": 1
+  }
+}
